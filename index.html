@@ -3,6 +3,8 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; connect-src https://script.google.com https://script.googleusercontent.com; base-uri 'none'; form-action 'none'">
 <title>FRAU LifeStats</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,600;12..96,800&display=swap" rel="stylesheet">
@@ -16,6 +18,7 @@
     --event:#7a3a3f; --task:#2f6b3b; --accent:#ff9b7a}
 }
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 html,body{margin:0}
 body{font-family:'Bricolage Grotesque',system-ui,sans-serif;background:var(--bg);color:var(--ink);min-height:100vh;
   padding:0 0 env(safe-area-inset-bottom)}
@@ -99,7 +102,8 @@ h1{margin:0;font-size:clamp(1.8rem,5vw,2.8rem);font-weight:800;letter-spacing:-.
 /* ---------- Configuración ---------- */
 const CONFIG = {
   url: "https://script.google.com/macros/s/AKfycbxK-mGGAQ3n2yJeYWvStda7tQ2cwiiYEx7O4nkDF1Oo3f6sToqpvflMxdPg8tzdRtpWbg/exec",
-  weekStart: [2025, 12, 26],        // [año, mes, día] de la fila 0 de la hoja
+  sheetTz: "Europe/Madrid",         // zona horaria de la hoja (sus fechas llegan en UTC)
+  timeoutMs: 30 * 1000,             // máximo de espera a la hoja
   refreshMs: 5 * 60 * 1000,         // refresco automático
   cacheKey: "lifestats:v2"
 };
@@ -127,9 +131,16 @@ const esc = s => String(s).replace(/[&<>"']/g, m => ({ "&":"&amp;","<":"&lt;",">
 const DAYS_ES = ["Domingo","Lunes","Martes","Miércoles","Jueves","Viernes","Sábado"];
 const STRIP = ["S","D","L","M","X","J","V"];           // la semana empieza en sábado
 
+// Minutos de una celda; vacía o negativa (la hoja manda -1 en celdas vacías) → NaN
+function mins(v) {
+  const n = v === "" || v == null ? NaN : Number(v);
+  return n >= 0 ? n : NaN;
+}
+
 function fmt(min) {
   if (!Number.isFinite(min)) return "--:--";
-  const h = Math.floor(min / 60), m = Math.round(min % 60);
+  min = Math.round(min);            // redondear antes de separar: evita "01:60"
+  const h = Math.floor(min / 60), m = min % 60;
   return String(h).padStart(2, "0") + ":" + String(m).padStart(2, "0");
 }
 
@@ -140,12 +151,23 @@ function weekProgress(now = new Date()) {
   return { dayIdx, advancement: (dayIdx + frac) / 7 };
 }
 
-// Índice de semana usando fechas locales (evita desfases por zona horaria / horario de verano)
-function weekIndex(now = new Date()) {
-  const [y, m, d] = CONFIG.weekStart;
-  const start = new Date(y, m - 1, d);
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  return Math.floor(Math.round((today - start) / 864e5) / 7);
+// "2027-01-01": viernes que cierra la semana actual (sábado → viernes). Si hoy es viernes, hoy mismo.
+function weekKey(now = new Date()) {
+  const toFriday = (5 - now.getDay() + 7) % 7;
+  const f = new Date(now.getFullYear(), now.getMonth(), now.getDate() + toFriday);
+  return [f.getFullYear(), String(f.getMonth() + 1).padStart(2, "0"), String(f.getDate()).padStart(2, "0")].join("-");
+}
+
+// Fecha de la columna "Semana" → "AAAA-MM-DD". Llega como medianoche local en UTC
+// ("2026-12-31T23:00:00.000Z" es el 01/01/2027); también admite texto "01/01/2027".
+const sheetDate = new Intl.DateTimeFormat("en", { timeZone: CONFIG.sheetTz, year: "numeric", month: "2-digit", day: "2-digit" });
+function rowKey(v) {
+  const txt = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(String(v ?? "").trim());
+  if (txt) return `${txt[3]}-${txt[2].padStart(2, "0")}-${txt[1].padStart(2, "0")}`;
+  const d = new Date(v || NaN);
+  if (isNaN(d)) return null;
+  const p = Object.fromEntries(sheetDate.formatToParts(d).map(x => [x.type, x.value]));
+  return `${p.year}-${p.month}-${p.day}`;
 }
 
 // "Texto día 12. Otra cosa*" → [{text, day, done}]
@@ -155,7 +177,7 @@ function parseItems(raw) {
     if (s.endsWith("*")) { done = true; s = s.slice(0, -1).trim(); }
     const w = s.split(" ");
     let day = null;
-    if (w.length > 2 && w[w.length - 2] === "día") { day = w.pop(); w.pop(); s = w.join(" "); }
+    if (w.length > 2 && /^d[ií]a$/i.test(w[w.length - 2])) { day = w.pop(); w.pop(); s = w.join(" "); }
     return { text: s, day, done };
   });
 }
@@ -191,13 +213,14 @@ function renderList(boxId, listId, raw, cls) {
 }
 
 function render(data) {
-  const row = data[weekIndex()];
-  if (!row) throw new Error("No hay fila en la hoja para esta semana (índice " + weekIndex() + ")");
+  const key = weekKey();
+  const found = data.find(r => r && rowKey(r.Semana) === key);
+  const row = found || {};                             // sin fila: se limpia la pantalla, no se deja otra semana
   const { advancement } = weekProgress();
-  const total = CATS.reduce((s, c) => s + (Number(row[c.k]) || 0), 0) || 1;
+  const total = CATS.reduce((s, c) => s + (mins(row[c.k]) || 0), 0) || 1;
 
   for (const c of CATS) {
-    const pv = Number(row[c.k]);
+    const pv = mins(row[c.k]);
     $("x-" + c.k).textContent = fmt(pv);
     $("r-" + c.k).textContent = fmt(pv * advancement);
     $("m-" + c.k).style.flexGrow = ((pv || 0) / total).toFixed(4);
@@ -205,45 +228,70 @@ function render(data) {
   renderList("evBox", "events", row.COMENTARIOS, "ev");
   renderList("tkBox", "tasks", row.TAREAS, "tk");
   $("grid").classList.remove("skeleton");
+  if (!found) throw new Error("no hay fila en la hoja para la semana del viernes " + key.split("-").reverse().join("/"));
 }
 
 /* ---------- Datos ---------- */
 const store = {
-  get() { try { return JSON.parse(localStorage.getItem(CONFIG.cacheKey)); } catch { return null; } },
+  get() {
+    try { const c = JSON.parse(localStorage.getItem(CONFIG.cacheKey)); return Array.isArray(c?.data) ? c : null; }
+    catch { return null; }
+  },
   set(v) { try { localStorage.setItem(CONFIG.cacheKey, JSON.stringify(v)); } catch {} }
 };
 
 function demoData() {
-  const d = []; d[weekIndex()] = { dorPV: 3360, proPV: 1500, ociPV: 900, ejePV: 360, clarPV: 240, piaPV: 180, leePV: 300,
+  return [{ Semana: weekKey().split("-").reverse().join("/"), dorPV: 3360, proPV: 1500, ociPV: 900, ejePV: 360, clarPV: 240, piaPV: 180, leePV: 300,
     socPV: 420, traPV: 200, comPV: 600, devPV: 480, forPV: 120, nadPV: 60,
-    COMENTARIOS: "Cumpleaños de Marta día 12. Concierto día 14", TAREAS: "Entregar informe día 11*. Practicar escalas. Comprar cañas día 13" };
-  return d;
+    COMENTARIOS: "Cumpleaños de Marta día 12. Concierto día 14", TAREAS: "Entregar informe día 11*. Practicar escalas. Comprar cañas día 13" }];
 }
 
+async function fetchData() {
+  const res = await fetch(CONFIG.url, { signal: AbortSignal.timeout(CONFIG.timeoutMs), credentials: "omit" });
+  if (!res.ok) throw new Error("HTTP " + res.status);
+  const data = await res.json();
+  if (!Array.isArray(data)) throw new Error("respuesta inesperada de la hoja");
+  return data;
+}
+
+function showError(msg) {
+  $("status").innerHTML = esc(msg) + ' <button id="retry">Reintentar</button>';
+  $("retry").onclick = load;
+}
+
+let loading = false;
 async function load() {
-  const status = $("status");
+  if (loading) return;                                 // evita peticiones solapadas
+  loading = true;
+  try { await refresh(); } finally { loading = false; }
+}
+
+async function refresh() {
+  const demo = new URLSearchParams(location.search).has("demo");
+  const cached = demo ? null : store.get();
   renderWeekStrip();
-  const cached = store.get();
-  if (cached && $("grid").classList.contains("skeleton")) {            // pintar al instante lo último conocido
-    try { render(cached.data); status.textContent = "Actualizando…"; } catch {}
+  if (cached) {                                        // pintar al instante lo último conocido, ya con la semana de hoy
+    try { render(cached.data); } catch {}
   }
+  $("status").textContent = "Actualizando…";
+
+  let data;
   try {
-    let data;
-    if (new URLSearchParams(location.search).has("demo")) data = demoData();
-    else {
-      const res = await fetch(CONFIG.url);
-      if (!res.ok) throw new Error("HTTP " + res.status);
-      data = await res.json();
-      store.set({ data, at: Date.now() });
-    }
-    render(data);
-    status.textContent = "Actualizado a las " + new Date().toLocaleTimeString("es-ES", { hour: "2-digit", minute: "2-digit" });
+    data = demo ? demoData() : await fetchData();
   } catch (err) {
     console.error(err);
-    const when = cached ? new Date(cached.at).toLocaleString("es-ES", { hour: "2-digit", minute: "2-digit", day: "numeric", month: "short" }) : null;
-    status.innerHTML = esc(cached ? "Sin conexión con la hoja. Mostrando datos de " + when : "No se pudieron cargar los datos: " + err.message)
-      + ' <button id="retry">Reintentar</button>';
-    $("retry").onclick = load;
+    $("grid").classList.remove("skeleton");
+    const when = cached && new Date(cached.at).toLocaleString("es-ES", { hour: "2-digit", minute: "2-digit", day: "numeric", month: "short" });
+    showError(cached ? "Sin conexión con la hoja. Mostrando datos de " + when : "No se pudieron cargar los datos: " + err.message);
+    return;
+  }
+  if (!demo) store.set({ data, at: Date.now() });
+  try {
+    render(data);
+    $("status").textContent = "Actualizado a las " + new Date().toLocaleTimeString("es-ES", { hour: "2-digit", minute: "2-digit" });
+  } catch (err) {
+    console.error(err);
+    showError("Datos recibidos, pero " + err.message);
   }
 }
 
